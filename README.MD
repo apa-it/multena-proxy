@@ -200,7 +200,11 @@ web:
   label_store_kind: "configmap" # kind of label store, currently only configmap and mysql are supported
   jwks_cert_url: https://sso.example.com/realms/internal/protocol/openid-connect/certs # url to the jwks certificate
   oauth_group_name: "groups" # name of the group field in the jwt token
+  expected_audience: [] # RECOMMENDED: e.g. ["multena"]. Tokens must have one of these in "aud". Empty = check off
+  expected_issuer: [] # RECOMMENDED: e.g. ["https://user.apa.at/auth/realms/apa"]. Tokens must have "iss" equal to one of these. Empty = check off
 ```
+
+**Token validation.** Always enforced, regardless of config: the signing algorithm must be on the allowlist of the request's path (`RS256` for user tokens, `RS256` or `PS256` for alert tokens; no HS*, ES*, `none`); tokens need a `kid` header and an `exp` claim. See "Keysets and paths" in the alert section. `expected_audience` and `expected_issuer` are opt-in: when empty the check is skipped, so existing deployments keep working. Set both to the values your clients use. Without them, any token signed by a key in the configured JWKS is accepted, including tokens issued for other clients of the same realm. At startup the log line `JWT validation settings` shows `jwt_audience_check` and `jwt_issuer_check` (`enabled`/`disabled`); a disabled check also logs a WARN.
 
 #### datasource section (thanos|loki)
 
@@ -244,8 +248,31 @@ alert:
   enabled: false # enable grafana alerting
   token_header: "X-Multena-alerting" # header which will be filled with the jwt token, as Grafana will not have a oauth token if a user setsup alerting via Grafana alerting.
   alert_cert_url: "https://sso.example.com/realms/internal/protocol/openid-connect/certs" # url to the jwks certificate that will be used to validate the jwt token that is only for alerting
-  alert_cert: '{"keys":[{"kid":"","kty":"RSA","alg":"RS256","use":"sig","n":""],"x5t":"","x5t#S256":""}]}' # an extra jwks certificate that will be used to validate the jwt token that is supoosed for alerting but will be also valid for other tokens
+  alert_cert: '{"keys":[{"kid":"","kty":"RSA","alg":"RS256","use":"sig","n":""],"x5t":"","x5t#S256":""}]}' # optional static jwks (transition: the PS256 alert key). Used ONLY on the alert path
+  expected_audience: [] # alert path only. Empty = check off (transition). e.g. ["multena-alert"] once Vault issues that aud
+  expected_issuer: [] # alert path only. Empty = check off (transition). Set to the issuer string Vault/OpenBao issues
 ```
+
+**Keysets and paths.** The proxy validates tokens against two separate keysets, and the path is chosen from the request, not from the token:
+
+| Path | Selected by | Keyset | Allowed algorithms | Expectations |
+|---|---|---|---|---|
+| user / MCP | `Authorization` header | `web.jwks_cert_url` (Keycloak) only | `RS256` | `web.expected_audience`, `web.expected_issuer` |
+| alert | alert `token_header` (only when `alert.enabled: true`) | `alert.alert_cert_url` and/or `alert.alert_cert` only | `RS256`, `PS256` | `alert.expected_audience`, `alert.expected_issuer` |
+
+Fail-closed rules:
+- A request with both `Authorization` and the alert token header is rejected (401/403), it is never resolved by preference.
+- A token signed by the alert keyset is never accepted on the user path, and a Keycloak token is never accepted on the alert path (kid lookup happens inside the path's keyset only).
+- Alert enabled without `alert_cert_url` and without `alert_cert` makes the proxy refuse to start.
+
+**Alert migration (transition).** Current static alert tokens (kid `hosting-multena`, PS256, `alert_cert`) carry no `aud` and an issuer that is not a URL (`APA-IT Hosting Linux - Multena JWT`). Therefore `alert.expected_audience` and `alert.expected_issuer` stay empty in the chart and config defaults until all alert tokens are reissued. Steps:
+1. Vault/OpenBao issues alert tokens with RS256 (`alert_cert_url` = Vault `identity/oidc/.well-known/keys`). The static PS256 key stays in `alert_cert` until its expiry (23.12.2026 / 29.12.2026).
+2. Reissued tokens carry `aud: multena-alert` and the agreed issuer string.
+3. Once every alert token carries `aud`/`iss`, set `alert.expected_audience` and `alert.expected_issuer` per environment. Removing `alert_cert` after expiry is a separate change.
+
+Keycloak audience mappers (`multena`) are only required for setting `web.expected_audience` in a deployment, not for these defaults.
+
+At startup the log line `JWT validation settings` is written once per active path (`"path":"user"`, and `"path":"alert"` when alerting is enabled), with the algorithms and the state of the audience/issuer checks; a disabled check also logs a WARN.
 
 #### db section
 

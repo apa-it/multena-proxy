@@ -20,6 +20,8 @@ proxy:
     tokenHeader: X-Multena-alert # header to use for the token
     certUrl: https://sso.example.com/realms/internal/protocol/openid-connect/certs
     cert: '' # local jwks cert
+    expectedAudience: [] # alert tokens: empty = check off. Transition: current alert tokens carry no aud, so keep empty until Vault issues aud "multena-alert"
+    expectedIssuer: [] # alert tokens: empty = check off. Transition: current alert tokens carry iss "APA-IT Hosting Linux - Multena JWT", not a URL
   db:
     enabled: false # enable mysql label provider
     user: multitenant
@@ -34,6 +36,10 @@ proxy:
     labelStoreKind: configmap # label provider either configmap or mysql
     oauthGroupName: "groups"
     jwksCertUrl: https://sso.example.com/realms/internal/protocol/openid-connect/certs
+    # RECOMMENDED to set. Tokens must carry one of these in "aud" (e.g. ["multena"]). Empty = check disabled.
+    expectedAudience: []
+    # RECOMMENDED to set. Token "iss" must equal one of these (e.g. ["https://sso.example.com/realms/internal"]). Empty = check disabled.
+    expectedIssuer: []
     tlsVerifySkip: false # skip tls verification very insecurely!!!
   # Pod-level security context for the multena-proxy Deployment.
   podSecurityContext:

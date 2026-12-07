@@ -31,6 +31,12 @@ type WebConfig struct {
 	JwksCertURL         string `mapstructure:"jwks_cert_url"`
 	OAuthGroupName      string `mapstructure:"oauth_group_name"`
 	ServiceAccountToken string `mapstructure:"service_account_token"`
+	// ExpectedAudience: a token must carry at least one of these in its aud
+	// claim. Empty = audience check disabled (backwards compatible).
+	ExpectedAudience []string `mapstructure:"expected_audience"`
+	// ExpectedIssuer: a token's iss claim must equal one of these. Empty =
+	// issuer check disabled (backwards compatible).
+	ExpectedIssuer []string `mapstructure:"expected_issuer"`
 }
 
 type AdminConfig struct {
@@ -41,8 +47,17 @@ type AdminConfig struct {
 type AlertConfig struct {
 	Enabled     bool   `mapstructure:"enabled"`
 	TokenHeader string `mapstructure:"token_header"`
-	CertURL     string `mapstructure:"alert_cert_url"`
-	Cert        string `mapstructure:"alert_cert"`
+	// CertURL is the JWKS URL of the alert keyset (e.g. Vault/OpenBao
+	// identity/oidc/.well-known/keys). Only used on the alert path.
+	CertURL string `mapstructure:"alert_cert_url"`
+	// Cert is an optional static JWKS (transition: the PS256 key with kid
+	// hosting-multena). It is merged into the alert keyset only.
+	Cert string `mapstructure:"alert_cert"`
+	// ExpectedAudience / ExpectedIssuer are checked on alert tokens only.
+	// Empty = check disabled (transition: current alert tokens carry no aud and
+	// an issuer string that is not a URL).
+	ExpectedAudience []string `mapstructure:"expected_audience"`
+	ExpectedIssuer   []string `mapstructure:"expected_issuer"`
 }
 
 type DevConfig struct {
@@ -223,22 +238,45 @@ func (a *App) WithTLSConfig() *App {
 	return a
 }
 
+// WithJWKS builds two separate keysets so that a token signed for one path can
+// never validate on the other:
+//   - a.Jwks: user/MCP path, Keycloak JWKS (web.jwks_cert_url) only.
+//   - a.AlertJwks: alert path, alert JWKS (alert.alert_cert_url and/or the
+//     static alert.alert_cert). nil when alerting is disabled.
+//
+// The path itself is chosen from the request (see selectAuthPath), never from
+// the token content.
 func (a *App) WithJWKS() *App {
 	log.Info().Msg("Init JWKS config")
-	urls := []string{a.Cfg.Web.JwksCertURL}
-	if a.Cfg.Alert.Enabled {
-		urls = []string{a.Cfg.Web.JwksCertURL, a.Cfg.Alert.CertURL}
-	}
-	var cert json.RawMessage
-	cert = nil
-	if a.Cfg.Alert.Cert != "" {
-		cert = json.RawMessage(a.Cfg.Alert.Cert)
-	}
-	jwks, err := NewCombinedJwks(context.Background(), urls, cert)
+
+	userJwks, err := NewCombinedJwks(context.Background(), []string{a.Cfg.Web.JwksCertURL}, nil)
 	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to create a keyfunc from the server's URL")
+		log.Fatal().Err(err).Msg("Failed to create the user keyfunc from the Keycloak JWKS URL")
 	}
-	log.Info().Str("url", a.Cfg.Web.JwksCertURL).Msg("JWKS URL")
-	a.Jwks = jwks
+	a.Jwks = userJwks
+	log.Info().Str("path", "user").Str("url", a.Cfg.Web.JwksCertURL).Msg("JWKS URL")
+
+	a.AlertJwks = nil
+	if a.Cfg.Alert.Enabled {
+		var staticCert json.RawMessage
+		if a.Cfg.Alert.Cert != "" {
+			staticCert = json.RawMessage(a.Cfg.Alert.Cert)
+		}
+		var urls []string
+		if a.Cfg.Alert.CertURL != "" {
+			urls = []string{a.Cfg.Alert.CertURL}
+		}
+		if len(urls) == 0 && staticCert == nil {
+			log.Fatal().Msg("alert is enabled but neither alert.alert_cert_url nor alert.alert_cert is set; refusing to start without an alert keyset")
+		}
+		alertJwks, err := NewCombinedJwks(context.Background(), urls, staticCert)
+		if err != nil {
+			log.Fatal().Err(err).Msg("Failed to create the alert keyfunc")
+		}
+		a.AlertJwks = alertJwks
+		log.Info().Str("path", "alert").Str("url", a.Cfg.Alert.CertURL).Bool("static_cert", staticCert != nil).Msg("JWKS URL")
+	}
+
+	a.logJWTValidation()
 	return a
 }

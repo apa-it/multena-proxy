@@ -20,6 +20,8 @@ data:
       label_store_kind: {{ .Values.proxy.web.labelStoreKind }}
       jwks_cert_url: {{ .Values.proxy.web.jwksCertUrl }}
       oauth_group_name: {{ .Values.proxy.web.oauthGroupName }}
+      expected_audience: {{ .Values.proxy.web.expectedAudience | default list | toJson }}
+      expected_issuer: {{ .Values.proxy.web.expectedIssuer | default list | toJson }}
 
     admin:
       bypass: {{ .Values.proxy.admin.bypass }}
@@ -30,6 +32,8 @@ data:
       token_header: {{ .Values.proxy.alert.tokenHeader }}
       alert_cert_url: {{ .Values.proxy.alert.certUrl }}
       alert_cert: {{ .Values.proxy.alert.cert | quote }}
+      expected_audience: {{ .Values.proxy.alert.expectedAudience | default list | toJson }}
+      expected_issuer: {{ .Values.proxy.alert.expectedIssuer | default list | toJson }}
 
     {{- if .Values.proxy.db.enabled }}
     db:
