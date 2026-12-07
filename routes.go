@@ -189,22 +189,34 @@ func handler(matchWord string, enforcer EnforceQL, tl string, dsURL string, tls 
 
 func setActorHeaderLogQL(r *http.Request, token OAuthToken, a *App) error {
 	if a.Cfg.Loki.ActorHeader != "" {
-		setActorHeader(r, a.Cfg.Loki.ActorHeader, a.Cfg.Loki.ActorHeaderSources, token)
+		setActorHeader(r, a.Cfg.Loki.ActorHeader, actorSourcesFor(r, a, a.Cfg.Loki.ActorHeaderSources), token)
 	}
 	return nil
 }
 
 func setActorHeaderPromQL(r *http.Request, token OAuthToken, a *App) error {
 	if a.Cfg.Thanos.ActorHeader != "" {
-		setActorHeader(r, a.Cfg.Thanos.ActorHeader, a.Cfg.Thanos.ActorHeaderSources, token)
+		setActorHeader(r, a.Cfg.Thanos.ActorHeader, actorSourcesFor(r, a, a.Cfg.Thanos.ActorHeaderSources), token)
 	}
 	return nil
 }
 
+// actorSourcesFor returns the configured source headers only for alert-token
+// requests. Interactive (Authorization-Bearer) requests get no sources, so a
+// client cannot pick its own fairness bucket via e.g. X-Rule-Uid; they always
+// use the token identity.
+func actorSourcesFor(r *http.Request, a *App, sources []string) []string {
+	if !isAlertTokenRequest(r, a) {
+		return nil
+	}
+	return sources
+}
+
 // setActorHeader sets the base64-encoded actor identity on the given header.
-// The identity is the first non-empty sanitized value of the configured
-// sources (checked in order); if none yields a value, it falls back to the
-// OAuth token identity (PreferredUsername + Email).
+// The identity is the first non-empty sanitized value of the given sources
+// (checked in order); if none yields a value, it falls back to the OAuth token
+// identity (PreferredUsername + Email). Callers pass nil sources for requests
+// that must not use header-derived identities (see actorSourcesFor).
 func setActorHeader(r *http.Request, header string, sources []string, token OAuthToken) {
 	data, ok := actorFromSources(r, sources)
 	if !ok {
