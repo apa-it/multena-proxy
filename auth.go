@@ -27,7 +27,7 @@ type OAuthToken struct {
 func getToken(r *http.Request, a *App) (OAuthToken, error) {
 	authToken := r.Header.Get("Authorization")
 	if authToken == "" {
-		if a.Cfg.Alert.Enabled && r.Header.Get(a.Cfg.Alert.TokenHeader) != "" {
+		if isAlertTokenRequest(r, a) {
 			authToken = r.Header.Get(a.Cfg.Alert.TokenHeader)
 		} else {
 			return OAuthToken{}, errors.New("no Authorization header found")
@@ -48,6 +48,15 @@ func getToken(r *http.Request, a *App) (OAuthToken, error) {
 		return OAuthToken{}, fmt.Errorf("invalid token")
 	}
 	return oauthToken, nil
+}
+
+// isAlertTokenRequest reports whether the request is authenticated via the
+// alert token path: no Authorization header, alert feature enabled and the
+// configured alert token header present. getToken and the actor-header logic
+// share this condition so it is maintained in exactly one place.
+func isAlertTokenRequest(r *http.Request, a *App) bool {
+	return r.Header.Get("Authorization") == "" &&
+		a.Cfg.Alert.Enabled && r.Header.Get(a.Cfg.Alert.TokenHeader) != ""
 }
 
 // parseJwtToken parses the JWT token string and constructs an OAuthToken from the parsed claims.

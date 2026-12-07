@@ -69,6 +69,10 @@ type ThanosConfig struct {
 	Key          string            `mapstructure:"key"`
 	Headers      map[string]string `mapstructure:"headers"`
 	ActorHeader  string            `mapstructure:"actor_header"`
+	// ActorHeaderSources is an ordered priority list of inbound request headers
+	// (e.g. X-Rule-Uid). The first non-empty sanitized value is used as actor
+	// identity; if none is present, the OAuth token identity is used.
+	ActorHeaderSources []string `mapstructure:"actor_header_sources"`
 }
 
 type LokiConfig struct {
@@ -79,6 +83,10 @@ type LokiConfig struct {
 	Key          string            `mapstructure:"key"`
 	Headers      map[string]string `mapstructure:"headers"`
 	ActorHeader  string            `mapstructure:"actor_header"`
+	// ActorHeaderSources is an ordered priority list of inbound request headers
+	// (e.g. X-Rule-Uid). The first non-empty sanitized value is used as actor
+	// identity; if none is present, the OAuth token identity is used.
+	ActorHeaderSources []string `mapstructure:"actor_header_sources"`
 }
 
 // LabelStoreCacheConfig configures the optional TTL cache sitting in front
