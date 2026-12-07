@@ -213,6 +213,8 @@ key: "./certs/thanos/tls.key" # path to the mtls key                 | Optional
 token: # headers which will be added to the request                 | Optional
   X-Scope-OrgID: "application"
 actor_header: "X-Loki-Actor-Path" # header that will be filled with a base64 username/email to enable loki fair usage | Optional 
+actor_header_sources: # ordered list of inbound request headers (e.g. Grafana alert rule UID); the first non-empty one is used as actor identity instead of the token username/email. Values are sanitized (no "|", no control chars, max 128 bytes). Default: empty list (token identity only) | Optional
+  - "X-Rule-Uid"
 
 ```
 

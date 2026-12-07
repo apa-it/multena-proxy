@@ -7,6 +7,9 @@ import (
 	"net/http/httputil"
 	"net/http/pprof"
 	"net/url"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 
@@ -186,20 +189,64 @@ func handler(matchWord string, enforcer EnforceQL, tl string, dsURL string, tls 
 
 func setActorHeaderLogQL(r *http.Request, token OAuthToken, a *App) error {
 	if a.Cfg.Loki.ActorHeader != "" {
-		data := fmt.Sprintf("%s%s", token.PreferredUsername, token.Email)
-		encoded := base64.StdEncoding.EncodeToString([]byte(data))
-		r.Header.Set(a.Cfg.Loki.ActorHeader, encoded)
+		setActorHeader(r, a.Cfg.Loki.ActorHeader, a.Cfg.Loki.ActorHeaderSources, token)
 	}
 	return nil
 }
 
 func setActorHeaderPromQL(r *http.Request, token OAuthToken, a *App) error {
 	if a.Cfg.Thanos.ActorHeader != "" {
-		data := fmt.Sprintf("%s%s", token.PreferredUsername, token.Email)
-		encoded := base64.StdEncoding.EncodeToString([]byte(data))
-		r.Header.Set(a.Cfg.Thanos.ActorHeader, encoded)
+		setActorHeader(r, a.Cfg.Thanos.ActorHeader, a.Cfg.Thanos.ActorHeaderSources, token)
 	}
 	return nil
+}
+
+// setActorHeader sets the base64-encoded actor identity on the given header.
+// The identity is the first non-empty sanitized value of the configured
+// sources (checked in order); if none yields a value, it falls back to the
+// OAuth token identity (PreferredUsername + Email).
+func setActorHeader(r *http.Request, header string, sources []string, token OAuthToken) {
+	data, ok := actorFromSources(r, sources)
+	if !ok {
+		data = fmt.Sprintf("%s%s", token.PreferredUsername, token.Email)
+	}
+	r.Header.Set(header, base64.StdEncoding.EncodeToString([]byte(data)))
+}
+
+// actorFromSources returns the sanitized value of the first configured source
+// header that yields a non-empty value after sanitizing.
+func actorFromSources(r *http.Request, sources []string) (string, bool) {
+	for _, src := range sources {
+		if v := sanitizeActorValue(r.Header.Get(src)); v != "" {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// actorValueMaxLen bounds the length of a header-derived actor identity,
+// analogous to Grafana's sanitizeHeaderValueMaxLen.
+const actorValueMaxLen = 128
+
+// sanitizeActorValue makes an inbound header value safe to embed in the Loki
+// query fairness actor path. It removes '|' (Loki's queue hierarchy separator)
+// and all control characters (incl. CR/LF), trims surrounding whitespace and
+// truncates to actorValueMaxLen bytes on a UTF-8 boundary.
+func sanitizeActorValue(v string) string {
+	v = strings.Map(func(r rune) rune {
+		if r == '|' || unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, v)
+	v = strings.TrimSpace(v)
+	if len(v) > actorValueMaxLen {
+		v = v[:actorValueMaxLen]
+		for !utf8.ValidString(v) {
+			v = v[:len(v)-1]
+		}
+	}
+	return v
 }
 
 // streamUp forwards the provided HTTP request to the specified upstream URL using
