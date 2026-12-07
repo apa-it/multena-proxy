@@ -16,9 +16,17 @@ var (
 )
 
 func NewCombinedJwks(ctx context.Context, urls []string, raw json.RawMessage) (keyfunc.Keyfunc, error) {
-	client, err := jwkset.NewDefaultHTTPClientCtx(ctx, urls)
-	if err != nil {
-		return nil, err
+	var client jwkset.Storage
+	if len(urls) > 0 {
+		httpClient, err := jwkset.NewDefaultHTTPClientCtx(ctx, urls)
+		if err != nil {
+			return nil, err
+		}
+		client = httpClient
+	} else {
+		// Static-only keyset (e.g. alert.alert_cert without alert_cert_url):
+		// jwkset refuses to build an HTTP client without URLs, so use memory storage.
+		client = jwkset.NewMemoryStorage()
 	}
 
 	if raw != nil {

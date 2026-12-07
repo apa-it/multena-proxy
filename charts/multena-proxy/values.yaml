@@ -20,6 +20,8 @@ proxy:
     tokenHeader: X-Multena-alert # header to use for the token
     certUrl: https://sso.example.com/realms/internal/protocol/openid-connect/certs
     cert: '' # local jwks cert
+    expectedAudience: [] # alert tokens: empty = check off. Transition: current alert tokens carry no aud, so keep empty until Vault issues aud "multena-alert"
+    expectedIssuer: [] # alert tokens: empty = check off. Transition: current alert tokens carry iss "APA-IT Hosting Linux - Multena JWT", not a URL
   db:
     enabled: false # enable mysql label provider
     user: multitenant

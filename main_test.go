@@ -29,11 +29,18 @@ func genJWKS(username, email string, groups []string, pk *rsa.PrivateKey) (strin
 }
 
 func setupTestMain() (App, map[string]string) {
+	app, tokens, _ := setupTestMainWithKey()
+	return app, tokens
+}
+
+// setupTestMainWithKey is setupTestMain that also returns the signing key, so
+// tests can serve the same key from an alert JWKS.
+func setupTestMainWithKey() (App, map[string]string, *rsa.PrivateKey) {
 	// Generate a new RSA key pair (RS256, matching Keycloak and the alert cert).
 	pk, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		fmt.Printf("Failed to generate private key: %s\n", err)
-		return App{}, nil
+		return App{}, nil, nil
 	}
 
 	jwks := []struct {
@@ -133,7 +140,7 @@ func setupTestMain() (App, map[string]string) {
 	}
 
 	app.LabelStore = &cmh
-	return app, tokens
+	return app, tokens, pk
 }
 
 func Test_reverseProxy(t *testing.T) {
@@ -317,10 +324,17 @@ func Test_reverseProxy(t *testing.T) {
 }
 
 func TestAlertAuth(t *testing.T) {
-	app, tokens := setupTestMain()
+	app, tokens, pk := setupTestMainWithKey()
+	// The alert path validates only against the alert keyset, so the alert
+	// JWKS must serve the signing key (the Keycloak keyset alone is not enough).
+	alertJWKS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, rsaJWKSJSON(&pk.PublicKey, "RS256"))
+	}))
+	t.Cleanup(alertJWKS.Close)
 	app.Cfg.Alert.Enabled = true
 	app.Cfg.Alert.TokenHeader = "X-Multena-Alert-Token"
-	app.Cfg.Alert.CertURL = "http://localhost:8080/jwks"
+	app.Cfg.Alert.CertURL = alertJWKS.URL
+	app.WithJWKS()
 
 	log.Level(2)
 

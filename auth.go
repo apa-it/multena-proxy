@@ -26,22 +26,18 @@ type OAuthToken struct {
 // getToken retrieves the OAuth token from the incoming HTTP request.
 // It extracts, parses, and validates the token from the Authorization header.
 func getToken(r *http.Request, a *App) (OAuthToken, error) {
-	authToken := r.Header.Get("Authorization")
-	if authToken == "" {
-		if a.Cfg.Alert.Enabled && r.Header.Get(a.Cfg.Alert.TokenHeader) != "" {
-			authToken = r.Header.Get(a.Cfg.Alert.TokenHeader)
-		} else {
-			return OAuthToken{}, errors.New("no Authorization header found")
-		}
+	path, authToken, err := selectAuthPath(r, a)
+	if err != nil {
+		return OAuthToken{}, err
 	}
 	// Never log the token value itself; it is a credential and must not depend on log level.
 	splitToken := strings.Split(authToken, "Bearer")
-	log.Trace().Int("parts", len(splitToken)).Msg("SplitToken")
+	log.Trace().Int("parts", len(splitToken)).Str("path", path.String()).Msg("SplitToken")
 	if len(splitToken) != 2 {
 		return OAuthToken{}, errors.New("invalid Authorization header")
 	}
 
-	oauthToken, token, err := parseJwtToken(strings.TrimSpace(splitToken[1]), a)
+	oauthToken, token, err := parseJwtTokenForPath(strings.TrimSpace(splitToken[1]), a, path)
 	if err != nil {
 		return OAuthToken{}, fmt.Errorf("error parsing token")
 	}
@@ -51,15 +47,56 @@ func getToken(r *http.Request, a *App) (OAuthToken, error) {
 	return oauthToken, nil
 }
 
-// allowedJWTAlgorithms pins the signing algorithms accepted for incoming tokens.
-// RS256 is what the Keycloak realm signs with; PS256 is what the static alert
-// certificate uses. The list is fixed in code and not derived from the JWK "alg"
-// field, so any other algorithm (HS*, ES*, RS384/512, none, ...) is rejected.
-var allowedJWTAlgorithms = []string{"RS256", "PS256"}
+// authPath identifies which keyset and expectations apply to a request.
+type authPath int
+
+const (
+	// userPath: Keycloak tokens (Authorization header), validated against a.Jwks.
+	userPath authPath = iota
+	// alertPath: alert tokens (alert.token_header), validated against a.AlertJwks.
+	alertPath
+)
+
+func (p authPath) String() string {
+	if p == alertPath {
+		return "alert"
+	}
+	return "user"
+}
+
+// Algorithm allowlists per path, fixed in code and not derived from the JWK
+// "alg" field. Keycloak signs RS256. Alert tokens: Vault/OpenBao identity tokens
+// are RS256; the static alert certificate (kid hosting-multena) is PS256 and
+// stays valid until its expiry, so both are accepted on the alert path only.
+var (
+	userJWTAlgorithms  = []string{"RS256"}
+	alertJWTAlgorithms = []string{"RS256", "PS256"}
+)
+
+// selectAuthPath decides the path from the request, never from the token.
+// Fail-closed: a request carrying both an Authorization header and the alert
+// token header is rejected instead of silently preferring one of them.
+// The alert header only counts when alerting is enabled.
+func selectAuthPath(r *http.Request, a *App) (authPath, string, error) {
+	authHeader := r.Header.Get("Authorization")
+	alertHeader := ""
+	if a.Cfg.Alert.Enabled && a.Cfg.Alert.TokenHeader != "" {
+		alertHeader = r.Header.Get(a.Cfg.Alert.TokenHeader)
+	}
+	switch {
+	case authHeader != "" && alertHeader != "":
+		return userPath, "", errors.New("ambiguous credentials: Authorization and alert token header are both set")
+	case authHeader != "":
+		return userPath, authHeader, nil
+	case alertHeader != "":
+		return alertPath, alertHeader, nil
+	default:
+		return userPath, "", errors.New("no Authorization header found")
+	}
+}
 
 // requireKid rejects tokens without a "kid" header before any key lookup.
-// Without it, keyfunc tries every key in the combined JWKS (Keycloak and alert
-// certificate), which would let a token signed for one path validate on the other.
+// Without it, keyfunc would try every key in the keyset of the path.
 func requireKid(kf jwt.Keyfunc) jwt.Keyfunc {
 	return func(t *jwt.Token) (any, error) {
 		if kid, _ := t.Header["kid"].(string); kid == "" {
@@ -88,8 +125,14 @@ func verifyIssuer(claims jwt.MapClaims, expected []string) error {
 // logJWTValidation states at startup which token checks are active, so a
 // disabled audience/issuer check is visible in the logs.
 func (a *App) logJWTValidation() {
-	aud, iss := a.Cfg.Web.ExpectedAudience, a.Cfg.Web.ExpectedIssuer
+	a.logPathValidation(userPath, userJWTAlgorithms, a.Cfg.Web.ExpectedAudience, a.Cfg.Web.ExpectedIssuer)
+	if a.Cfg.Alert.Enabled {
+		a.logPathValidation(alertPath, alertJWTAlgorithms, a.Cfg.Alert.ExpectedAudience, a.Cfg.Alert.ExpectedIssuer)
+	}
+}
 
+// logPathValidation states at startup which token checks are active on one path.
+func (a *App) logPathValidation(path authPath, algorithms []string, aud, iss []string) {
 	audState, issState := "disabled", "disabled"
 	if len(aud) > 0 {
 		audState = "enabled"
@@ -99,36 +142,66 @@ func (a *App) logJWTValidation() {
 	}
 
 	log.Info().
-		Strs("jwt_algorithms", allowedJWTAlgorithms).
+		Str("path", path.String()).
+		Strs("jwt_algorithms", algorithms).
 		Str("jwt_audience_check", audState).
 		Strs("expected_audience", aud).
 		Str("jwt_issuer_check", issState).
 		Strs("expected_issuer", iss).
 		Msg("JWT validation settings")
 	if audState == "disabled" {
-		log.Warn().Msg("JWT audience check is DISABLED (web.expected_audience is empty): tokens issued for other clients of the realm are accepted")
+		log.Warn().Str("path", path.String()).Msg("JWT audience check is DISABLED (expected_audience is empty): tokens issued for other clients of the realm are accepted")
 	}
 	if issState == "disabled" {
-		log.Warn().Msg("JWT issuer check is DISABLED (web.expected_issuer is empty)")
+		log.Warn().Str("path", path.String()).Msg("JWT issuer check is DISABLED (expected_issuer is empty)")
 	}
 }
 
-// parseJwtToken parses the JWT token string and constructs an OAuthToken from the parsed claims.
+// parseJwtToken validates a user/MCP-path token (Keycloak keyset). Kept as the
+// entry point for the user path; alert tokens go through parseJwtTokenForPath.
+func parseJwtToken(tokenString string, a *App) (OAuthToken, *jwt.Token, error) {
+	return parseJwtTokenForPath(tokenString, a, userPath)
+}
+
+// parseJwtTokenForPath parses the JWT token string and constructs an OAuthToken from the parsed claims.
 // It returns the constructed OAuthToken, the parsed jwt.Token, and any error that occurred during parsing.
 //
+// The keyset, the algorithm allowlist and the expected aud/iss all depend on path;
+// a token is only ever checked against the keyset of its own path.
+//
 // Always enforced: allowed signing algorithms, a kid header and an exp claim.
-// Enforced only when configured: web.expected_audience and web.expected_issuer.
-func parseJwtToken(tokenString string, a *App) (OAuthToken, *jwt.Token, error) {
+// Enforced only when configured: expected_audience and expected_issuer of the path.
+func parseJwtTokenForPath(tokenString string, a *App, path authPath) (OAuthToken, *jwt.Token, error) {
 	var oAuthToken OAuthToken
 	var claimsMap jwt.MapClaims
 
-	token, err := jwt.ParseWithClaims(tokenString, &claimsMap, requireKid(a.Jwks.Keyfunc),
-		jwt.WithValidMethods(allowedJWTAlgorithms),
+	var keyset jwt.Keyfunc
+	var algorithms, aud, iss []string
+	switch path {
+	case userPath:
+		if a.Jwks == nil {
+			return oAuthToken, nil, errors.New("user keyset not initialised")
+		}
+		keyset = a.Jwks.Keyfunc
+		algorithms, aud, iss = userJWTAlgorithms, a.Cfg.Web.ExpectedAudience, a.Cfg.Web.ExpectedIssuer
+	case alertPath:
+		if a.AlertJwks == nil {
+			// Fail closed: alert tokens are rejected when no alert keyset exists.
+			return oAuthToken, nil, errors.New("alert path is not enabled")
+		}
+		keyset = a.AlertJwks.Keyfunc
+		algorithms, aud, iss = alertJWTAlgorithms, a.Cfg.Alert.ExpectedAudience, a.Cfg.Alert.ExpectedIssuer
+	default:
+		return oAuthToken, nil, errors.New("unknown auth path")
+	}
+
+	token, err := jwt.ParseWithClaims(tokenString, &claimsMap, requireKid(keyset),
+		jwt.WithValidMethods(algorithms),
 		jwt.WithExpirationRequired(),
-		jwt.WithAudience(a.Cfg.Web.ExpectedAudience...), // no-op when empty
+		jwt.WithAudience(aud...), // no-op when empty
 	)
 	if err != nil {
-		log.Error().Err(err).Msg("Error parsing token")
+		log.Error().Err(err).Str("path", path.String()).Msg("Error parsing token")
 		return oAuthToken, nil, err
 	}
 
@@ -136,7 +209,7 @@ func parseJwtToken(tokenString string, a *App) (OAuthToken, *jwt.Token, error) {
 		log.Trace().Msg("Token is invalid")
 	}
 
-	if err := verifyIssuer(claimsMap, a.Cfg.Web.ExpectedIssuer); err != nil {
+	if err := verifyIssuer(claimsMap, iss); err != nil {
 		log.Error().Err(err).Msg("Error validating token issuer")
 		return oAuthToken, nil, err
 	}

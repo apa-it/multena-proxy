@@ -207,16 +207,23 @@ func TestParseJwtToken_MissingKid_Rejected(t *testing.T) {
 // --- algorithm pinning: always on, regardless of aud/iss config -------------
 
 func TestParseJwtToken_AllowedAlgorithms_Accepted(t *testing.T) {
-	// RS256: Keycloak realm signing. PS256: static alert certificate in ocpmgmt
-	// (its JWK alg is PS256, so the JWKS for that case must advertise PS256).
+	// User path: RS256 only (Keycloak realm signing). PS256 is the alert-path
+	// algorithm and must not validate here; see TestUserPath_PS256_Rejected and
+	// the alert-path tests in jwt_keyset_test.go.
 	key := newRSAKeyForTest(t)
 
-	for _, method := range []jwt.SigningMethod{jwt.SigningMethodRS256, jwt.SigningMethodPS256} {
-		app := newJWTTestAppWithAlg(t, &key.PublicKey, method.Alg(), nil, nil)
-		tok := signTestToken(t, method, key, validClaims(testAudience, testIssuer), "testKid")
-		_, _, err := parseJwtToken(tok, app)
-		assert.NoError(t, err, "%s must be accepted", method.Alg())
-	}
+	app := newJWTTestAppWithAlg(t, &key.PublicKey, jwt.SigningMethodRS256.Alg(), nil, nil)
+	tok := signTestToken(t, jwt.SigningMethodRS256, key, validClaims(testAudience, testIssuer), "testKid")
+	_, _, err := parseJwtToken(tok, app)
+	assert.NoError(t, err, "RS256 must be accepted on the user path")
+}
+
+func TestUserPath_PS256_Rejected(t *testing.T) {
+	key := newRSAKeyForTest(t)
+	app := newJWTTestAppWithAlg(t, &key.PublicKey, jwt.SigningMethodPS256.Alg(), nil, nil)
+	tok := signTestToken(t, jwt.SigningMethodPS256, key, validClaims(testAudience, testIssuer), "testKid")
+	_, _, err := parseJwtToken(tok, app)
+	assert.Error(t, err, "PS256 must not be accepted on the user path")
 }
 
 func TestParseJwtToken_UnexpectedAlgorithm_Rejected(t *testing.T) {
@@ -263,7 +270,8 @@ func TestWithJWKS_LogsValidationState(t *testing.T) {
 	})
 	assert.Contains(t, disabled.String(), `"jwt_audience_check":"disabled"`)
 	assert.Contains(t, disabled.String(), `"jwt_issuer_check":"disabled"`)
-	assert.Contains(t, disabled.String(), `"jwt_algorithms":["RS256","PS256"]`)
+	assert.Contains(t, disabled.String(), `"path":"user"`)
+	assert.Contains(t, disabled.String(), `"jwt_algorithms":["RS256"]`)
 	assert.Contains(t, disabled.String(), `"level":"warn"`, "disabled checks must produce a warning")
 
 	var enabled bytes.Buffer

@@ -18,7 +18,8 @@ import (
 )
 
 type App struct {
-	Jwks                keyfunc.Keyfunc
+	Jwks                keyfunc.Keyfunc // user/MCP path: Keycloak keyset only
+	AlertJwks           keyfunc.Keyfunc // alert path: alert keyset only; nil when alerting is disabled
 	Cfg                 *Config
 	TlS                 *tls.Config
 	ServiceAccountToken string
